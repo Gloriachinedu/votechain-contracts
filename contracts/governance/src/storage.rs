@@ -101,8 +101,11 @@ pub const TTL_MAX_LEDGERS: u32 = 3_110_400;
 //   DataKey::VoterSnapshot(proposal_id, voter) – balance snapshot at vote time
 //   DataKey::LastProposal(proposer)        – timestamp of proposer's last proposal
 //
-// TEMPORARY storage  – not used in this contract. Allowances in the token
-//                      contract use temporary storage; see token/src/storage.rs.
+// TEMPORARY storage  – short-lived, ledger-TTL-bound entries. Used for
+//                      in-flight multisig admin actions (ADR-007) so that
+//                      pending actions expire automatically if never approved.
+//
+//   DataKey::PendingAction(id)             – pending multisig admin action
 // =============================================================================
 
 /// Persists a proposal to contract storage, keyed by its ID.
@@ -576,4 +579,138 @@ pub fn get_min_quorum_bps(env: &Env) -> u32 {
         .instance()
         .get(&DataKey::MinQuorumBps)
         .unwrap_or(10)
+}
+
+// ---------------------------------------------------------------------------
+// Multisig admin storage (ADR-007, issue #642)
+// ---------------------------------------------------------------------------
+//
+// Admin actions are gated behind an M-of-N multisig.  The signer set and the
+// threshold are singleton configuration values and therefore live in instance
+// storage.  In-flight actions (partially signed) are stored in temporary
+// storage so they expire automatically with the ledger TTL if never approved,
+// preventing stale actions from lingering indefinitely.
+
+/// Stores the multisig admin signer set in instance storage.
+pub fn set_multisig_admins(env: &Env, admins: &Vec<Address>) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MultisigAdmins, admins);
+}
+
+/// Returns the configured multisig admin signer set.
+///
+/// Returns an empty vector if no signer set has been configured.
+pub fn get_multisig_admins(env: &Env) -> Vec<Address> {
+    env.storage()
+        .instance()
+        .get(&DataKey::MultisigAdmins)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// Stores the multisig approval threshold (M in M-of-N) in instance storage.
+pub fn set_multisig_threshold(env: &Env, threshold: u32) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MultisigThreshold, &threshold);
+}
+
+/// Returns the configured multisig approval threshold.
+///
+/// Defaults to `0` if never set (meaning no threshold has been configured).
+pub fn get_multisig_threshold(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MultisigThreshold)
+        .unwrap_or(0)
+}
+
+/// Enables or disables multisig enforcement for admin actions.
+pub fn set_multisig_enabled(env: &Env, enabled: bool) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MultisigEnabled, &enabled);
+}
+
+/// Returns `true` if multisig enforcement is enabled for admin actions.
+///
+/// Defaults to `false` so that contracts initialised before ADR-007 keep
+/// their existing single-admin behaviour until explicitly migrated.
+pub fn is_multisig_enabled(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::MultisigEnabled)
+        .unwrap_or(false)
+}
+
+/// Returns `true` if `addr` is a member of the configured multisig signer set.
+pub fn is_multisig_admin(env: &Env, addr: &Address) -> bool {
+    let admins = get_multisig_admins(env);
+    admins.iter().any(|a| a == *addr)
+}
+
+/// Returns the number of configured multisig signers.
+pub fn multisig_admin_count(env: &Env) -> u32 {
+    get_multisig_admins(env).len()
+}
+
+/// Stores a pending multisig action in temporary storage, keyed by its ID.
+///
+/// Temporary storage is used so that unapproved actions expire with the
+/// ledger TTL and cannot be replayed long after they were proposed.
+pub fn set_pending_action(env: &Env, action_id: u64, action: &PendingMultisigAction) {
+    let key = DataKey::PendingAction(action_id);
+    env.storage().temporary().set(&key, action);
+    env.storage()
+        .temporary()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Loads a pending multisig action by ID, or `None` if it does not exist
+/// (never created, already executed, or expired).
+pub fn get_pending_action(env: &Env, action_id: u64) -> Option<PendingMultisigAction> {
+    let key = DataKey::PendingAction(action_id);
+    let action: Option<PendingMultisigAction> = env.storage().temporary().get(&key);
+    if action.is_some() {
+        env.storage()
+            .temporary()
+            .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+    }
+    action
+}
+
+/// Removes a pending multisig action from temporary storage.
+pub fn clear_pending_action(env: &Env, action_id: u64) {
+    env.storage()
+        .temporary()
+        .remove(&DataKey::PendingAction(action_id));
+}
+
+/// Returns `true` if a pending multisig action with the given ID exists.
+pub fn has_pending_action(env: &Env, action_id: u64) -> bool {
+    env.storage()
+        .temporary()
+        .has(&DataKey::PendingAction(action_id))
+}
+
+/// Allocates and returns the next pending-action ID.
+///
+/// The counter is stored in instance storage and is monotonic, so action IDs
+/// are never reused even after an action is executed or expires.
+///
+/// # Errors
+/// - [`ContractError::ProposalCountOverflow`] if the counter would exceed `u64::MAX`.
+pub fn next_pending_action_id(env: &Env) -> Result<u64, ContractError> {
+    let current: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::PendingActionCount)
+        .unwrap_or(0);
+    let n = current
+        .checked_add(1)
+        .ok_or(ContractError::ProposalCountOverflow)?;
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingActionCount, &n);
+    Ok(n)
 }
