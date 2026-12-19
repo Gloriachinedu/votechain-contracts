@@ -27,15 +27,33 @@
 //!   `ProposalCount`, `MinProposalBalance`, `ProposalCooldown`, `MinDuration`, `MaxDuration`, `Version`).
 //!   Shares the contract instance TTL; cheap to access.
 //! - **Persistent** – proposal data and per-voter records (`Proposal`,
-//!   `HasVoted`, `VoteRecord`, `VoterSnapshot`, `LastProposal`).
+//!   `HasVoted`, `VoteRecord`, `VoterSnapshot`, `LastProposal`,
+//!   `VoteLock`, `ProposalBalanceCheckpoint`).
 //!   Survives ledger expiry; must be bumped explicitly for long-lived entries.
 //!
 //! ## Key-space isolation between related variants
 //!
 //! Several variants share the same payload shape `(u64, Address)` but are
-//! distinct enum variants (`HasVoted`, `VoteRecord`, `VoterSnapshot`).
-//! Because the discriminant is part of the serialised key, these can never
-//! collide even when called with identical arguments.
+//! distinct enum variants (`HasVoted`, `VoteRecord`, `VoterSnapshot`,
+//! `VoteLock`).  Because the discriminant is part of the serialised key, these
+//! can never collide even when called with identical arguments.
+//!
+//! ## SEC-011 flash-loan mitigation keys
+//!
+//! Live-balance voting is vulnerable to flash loans: an attacker can borrow a
+//! large balance, vote, and repay within a single transaction.  The mitigation
+//! implemented here is a **lock window**: a voter's balance must be held for at
+//! least `VoteLockWindow` seconds before it counts toward a vote.
+//!
+//! - `DataKey::VoteLock(voter)` – persistent; timestamp at which the voter's
+//!   current balance became "locked" (i.e. the last time their balance
+//!   increased or was first observed).  A vote is only valid if
+//!   `now - lock_ts >= lock_window`.
+//! - `DataKey::VoteLockWindow` – instance; configured lock window in seconds
+//!   (defaults to `DEFAULT_VOTE_LOCK_WINDOW`).
+//! - `DataKey::ProposalBalanceCheckpoint(proposal_id)` – persistent; ledger
+//!   timestamp at which the proposal's balance checkpoint was taken, used to
+//!   reject votes cast from balances acquired after the checkpoint.
 
 use crate::types::{ContractError, ContractState, DataKey, PendingMultisigAction, Proposal, ProposalTemplate, VoteRecord};
 use soroban_sdk::{Address, Env, Vec};
@@ -307,6 +325,103 @@ pub fn get_voter_snapshot(env: &Env, proposal_id: u64, voter: &Address) -> Optio
     env.storage()
         .persistent()
         .get(&DataKey::VoterSnapshot(proposal_id, voter.clone()))
+}
+
+/// Returns `true` if a vote-weight snapshot has already been recorded for
+/// `voter` on `proposal_id`.
+///
+/// SEC-011: used to guarantee the snapshot is written exactly once per voter
+/// per proposal, so a later balance change cannot overwrite the weight that
+/// was used to cast the vote.
+pub fn has_voter_snapshot(env: &Env, proposal_id: u64, voter: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .has(&DataKey::VoterSnapshot(proposal_id, voter.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// SEC-011 flash-loan mitigation: vote lock window and balance checkpoints
+// ---------------------------------------------------------------------------
+
+/// Default vote lock window in seconds (1 hour).
+///
+/// A voter's balance must be held for at least this long before it can be used
+/// to vote, which blocks same-transaction flash-loan voting.
+pub const DEFAULT_VOTE_LOCK_WINDOW: u64 = 3_600;
+
+/// Stores the timestamp at which `voter`'s balance became locked.
+///
+/// SEC-011: the lock timestamp is recorded when the voter's balance is first
+/// observed (or when it increases).  A vote is only accepted once the balance
+/// has been held for at least the configured lock window.
+pub fn set_vote_lock(env: &Env, voter: &Address, ts: u64) {
+    let key = DataKey::VoteLock(voter.clone());
+    env.storage().persistent().set(&key, &ts);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Returns the timestamp at which `voter`'s balance became locked, if any.
+pub fn get_vote_lock(env: &Env, voter: &Address) -> Option<u64> {
+    let key = DataKey::VoteLock(voter.clone());
+    let ts = env.storage().persistent().get(&key);
+    if ts.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+    }
+    ts
+}
+
+/// Removes the vote lock record for `voter`.
+pub fn clear_vote_lock(env: &Env, voter: &Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::VoteLock(voter.clone()));
+}
+
+/// Stores the configured vote lock window in seconds.
+pub fn set_vote_lock_window(env: &Env, seconds: u64) {
+    env.storage()
+        .instance()
+        .set(&DataKey::VoteLockWindow, &seconds);
+}
+
+/// Returns the configured vote lock window in seconds.
+///
+/// Defaults to [`DEFAULT_VOTE_LOCK_WINDOW`] if never set.
+pub fn get_vote_lock_window(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::VoteLockWindow)
+        .unwrap_or(DEFAULT_VOTE_LOCK_WINDOW)
+}
+
+/// Records the ledger timestamp at which the balance checkpoint for
+/// `proposal_id` was taken.
+///
+/// SEC-011: balances acquired after this checkpoint cannot be used to vote on
+/// the proposal, which prevents flash-loan voting against an already-open
+/// proposal.
+pub fn set_proposal_balance_checkpoint(env: &Env, proposal_id: u64, ts: u64) {
+    let key = DataKey::ProposalBalanceCheckpoint(proposal_id);
+    env.storage().persistent().set(&key, &ts);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Returns the balance checkpoint timestamp for `proposal_id`, if any.
+pub fn get_proposal_balance_checkpoint(env: &Env, proposal_id: u64) -> Option<u64> {
+    let key = DataKey::ProposalBalanceCheckpoint(proposal_id);
+    let ts = env.storage().persistent().get(&key);
+    if ts.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+    }
+    ts
 }
 /// Stores the contract version as a `(major, minor, patch)` tuple.
 pub fn set_version(env: &Env, version: (u32, u32, u32)) {
