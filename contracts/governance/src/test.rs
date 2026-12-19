@@ -2267,6 +2267,102 @@ fn test_unpause_emits_event() {
     );
 }
 
+// ── #643: timelock-gated emergency pause tests ────────────────────────────────
+
+/// announce_pause emits the "pause_ann" event carrying the admin and the
+/// timestamp at which the pause may be enacted.
+#[test]
+fn test_announce_pause_emits_event_with_admin_and_enact_after() {
+    let t = setup_env();
+    let now = t.env.ledger().timestamp();
+    t.client.announce_pause(&t.admin);
+
+    let events = t.env.events().all();
+    assert!(
+        events.iter().any(|(_, topics, data)| {
+            topics == (symbol_short!("pause_ann"),).into_val(&t.env)
+                && <(Address, u64)>::try_from_val(&t.env, &data).ok()
+                    == Some((t.admin.clone(), now + PAUSE_TIMELOCK))
+        }),
+        "expected 'pause_ann' event with admin and enact-after timestamp"
+    );
+}
+
+/// enact_pause before the timelock elapses reverts with the timelock error.
+#[test]
+#[should_panic(expected = "Error(Contract, #29)")]
+fn test_enact_pause_before_timelock_reverts() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    // Timelock has not elapsed yet — must revert.
+    t.client.enact_pause(&t.admin);
+}
+
+/// enact_pause after the timelock sets the contract paused and emits the
+/// "paused" alert event.
+#[test]
+fn test_enact_pause_after_timelock_pauses_and_emits_event() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    t.env.ledger().with_mut(|l| l.timestamp += PAUSE_TIMELOCK);
+
+    t.client.enact_pause(&t.admin);
+    assert!(t.client.paused());
+
+    let events = t.env.events().all();
+    assert!(
+        events
+            .iter()
+            .any(|(_, topics, _)| { topics == (symbol_short!("paused"),).into_val(&t.env) }),
+        "expected 'paused' alert event to be emitted on enact_pause"
+    );
+}
+
+/// Non-admin callers are rejected for announce_pause.
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_announce_pause_non_admin_reverts() {
+    let t = setup_env();
+    let attacker = Address::generate(&t.env);
+    t.client.announce_pause(&attacker);
+}
+
+/// Non-admin callers are rejected for enact_pause.
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_enact_pause_non_admin_reverts() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    t.env.ledger().with_mut(|l| l.timestamp += PAUSE_TIMELOCK);
+    let attacker = Address::generate(&t.env);
+    t.client.enact_pause(&attacker);
+}
+
+/// After unpause the contract is usable again (proposal creation succeeds).
+#[test]
+fn test_unpause_after_timelocked_pause_restores_usability() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    t.env.ledger().with_mut(|l| l.timestamp += PAUSE_TIMELOCK);
+    t.client.enact_pause(&t.admin);
+    assert!(t.client.paused());
+
+    t.client.unpause(&t.admin);
+    assert!(!t.client.paused());
+
+    let proposer = Address::generate(&t.env);
+    let id = t.client.create_proposal(
+        &proposer,
+        &String::from_str(&t.env, "After unpause"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+    );
+    assert_eq!(t.client.get_proposal(&id).state, ProposalState::Active);
+}
+
+// ── end #643 ──────────────────────────────────────────────────────────────────
+
 // ── end SEC-018 ───────────────────────────────────────────────────────────────
 
 // ── TEST-ADMIN-EXEC-CANCEL: Admin-only execution and cancellation tests ──────

@@ -58,6 +58,8 @@ use storage::{
     set_max_duration, set_min_duration, set_min_proposal_balance, set_min_quorum_bps,
     set_paused, set_pending_admin, set_previous_wasm_hash, set_proposal_cooldown,
     set_restrict_admin_vote, set_timelock_duration, set_version, set_voting_token,
+    clear_pending_pause, get_pause_timelock, get_pending_pause, set_pause_timelock,
+    set_pending_pause,
 };
 
 const MAX_TITLE_LEN: u32 = 128;
@@ -83,6 +85,12 @@ fn quorum_is_met(total_votes: i128, quorum: i128, votes_yes: i128, votes_no: i12
 /// window shorter than this constant could expire unexpectedly due to clock
 /// skew.  Enforced by [`GovernanceContract::propose_admin_transfer`].
 const MIN_TRANSFER_WINDOW: u64 = 300;
+
+/// Default delay (in seconds) between announcing an emergency pause and being
+/// able to enact it.  Used when no explicit pause timelock has been configured.
+/// 1 hour gives token holders and indexers time to react to a compromised
+/// admin key before governance is halted.
+pub const DEFAULT_PAUSE_TIMELOCK: u64 = 3_600;
 
 // SEC-004: Stellar null/zero address used as the sentinel for invalid inputs.
 const ZERO_ADDRESS: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -192,6 +200,7 @@ impl GovernanceContract {
         if min_quorum_bps > 0 {
             set_min_quorum_bps(&env, min_quorum_bps);
         }
+        set_pause_timelock(&env, DEFAULT_PAUSE_TIMELOCK);
         set_version(&env, (1, 0, 0));
         set_contract_state(&env, &ContractState::Ready);
         events::contract_initialized(&env, &admin);
@@ -1198,6 +1207,11 @@ impl GovernanceContract {
     /// Read-only functions (`get_proposal`, `get_vote`, `has_voted`, etc.) remain
     /// available while paused. Only the admin may call this.
     ///
+    /// This is the *instant* pause path.  It emits the `Paused` alert event so
+    /// indexers can immediately detect and surface the halt.  For a
+    /// timelock-gated pause (recommended when the admin key may be compromised)
+    /// use [`announce_pause`] followed by [`enact_pause`].
+    ///
     /// # Errors
     /// - [`ContractError::InvalidAddress`] if `admin` is the zero address.
     /// - [`ContractError::NotAdmin`] if `admin` does not match the stored admin.
@@ -1208,7 +1222,93 @@ impl GovernanceContract {
             return Err(ContractError::NotAdmin);
         }
         set_paused(&env, true);
+        // Clear any outstanding announcement — the pause is already in effect.
+        clear_pending_pause(&env);
         events::contract_paused(&env, &admin);
+        Ok(())
+    }
+
+    /// Announces an upcoming emergency pause (timelock step 1 of 2).
+    ///
+    /// Records the announcing admin and the timestamp at which the pause may be
+    /// enacted (`now + pause_timelock`), and emits a `PauseAnnounced` alert event
+    /// so indexers and token holders can react before governance is halted.
+    ///
+    /// The delay is configured via [`set_pause_timelock`] and defaults to
+    /// [`DEFAULT_PAUSE_TIMELOCK`] (1 hour).
+    ///
+    /// # Errors
+    /// - [`ContractError::InvalidAddress`] if `admin` is the zero address.
+    /// - [`ContractError::NotAdmin`] if `admin` does not match the stored admin.
+    pub fn announce_pause(env: Env, admin: Address) -> Result<(), ContractError> {
+        admin.require_auth();
+        require_non_zero_address(&env, &admin)?;
+        if get_admin(&env)? != admin {
+            return Err(ContractError::NotAdmin);
+        }
+        let now = env.ledger().timestamp();
+        let delay = get_pause_timelock(&env);
+        let enact_after = now.saturating_add(delay);
+        set_pending_pause(&env, &admin, enact_after);
+        events::pause_announced(&env, &admin, enact_after);
+        Ok(())
+    }
+
+    /// Enacts a previously announced emergency pause (timelock step 2 of 2).
+    ///
+    /// Requires that [`announce_pause`] was called and that the current ledger
+    /// timestamp is at or after the recorded `enact_after`.  On success the
+    /// contract is paused, the announcement is cleared, and the `Paused` alert
+    /// event is emitted.
+    ///
+    /// # Errors
+    /// - [`ContractError::InvalidAddress`] if `admin` is the zero address.
+    /// - [`ContractError::NotAdmin`] if `admin` does not match the stored admin.
+    /// - [`ContractError::PauseNotAnnounced`] if no pause announcement is pending.
+    /// - [`ContractError::PauseTimelockNotElapsed`] if the timelock has not yet elapsed.
+    pub fn enact_pause(env: Env, admin: Address) -> Result<(), ContractError> {
+        admin.require_auth();
+        require_non_zero_address(&env, &admin)?;
+        if get_admin(&env)? != admin {
+            return Err(ContractError::NotAdmin);
+        }
+        let (_, enact_after) = get_pending_pause(&env).ok_or(ContractError::PauseNotAnnounced)?;
+        if env.ledger().timestamp() < enact_after {
+            return Err(ContractError::PauseTimelockNotElapsed);
+        }
+        set_paused(&env, true);
+        clear_pending_pause(&env);
+        events::contract_paused(&env, &admin);
+        Ok(())
+    }
+
+    /// Returns the pending pause announcement as `(announcer, enact_after)`, if any.
+    pub fn get_pending_pause(env: Env) -> Option<(Address, u64)> {
+        get_pending_pause(&env)
+    }
+
+    /// Returns the configured pause timelock delay in seconds.
+    pub fn get_pause_timelock(env: Env) -> u64 {
+        get_pause_timelock(&env)
+    }
+
+    /// Configures the delay (in seconds) between [`announce_pause`] and
+    /// [`enact_pause`].  Only the admin may call this.
+    ///
+    /// # Errors
+    /// - [`ContractError::InvalidAddress`] if `admin` is the zero address.
+    /// - [`ContractError::NotAdmin`] if `admin` does not match the stored admin.
+    pub fn set_pause_timelock(
+        env: Env,
+        admin: Address,
+        delay_secs: u64,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        require_non_zero_address(&env, &admin)?;
+        if get_admin(&env)? != admin {
+            return Err(ContractError::NotAdmin);
+        }
+        set_pause_timelock(&env, delay_secs);
         Ok(())
     }
 
@@ -1230,6 +1330,7 @@ impl GovernanceContract {
             return Err(ContractError::NotPaused);
         }
         set_paused(&env, false);
+        clear_pending_pause(&env);
         events::contract_unpaused(&env, &admin);
         Ok(())
     }
@@ -1305,6 +1406,13 @@ impl GovernanceContract {
     /// Returns the contract lifecycle state.
     pub fn get_state(env: Env) -> ContractState {
         get_contract_state(&env)
+    }
+
+    /// Returns the pending pause announcement as `(announcer, enact_after)`, if any.
+    ///
+    /// Read-only helper for indexers and frontends.
+    pub fn pending_pause(env: Env) -> Option<(Address, u64)> {
+        get_pending_pause(&env)
     }
 
     /// Lists proposals with offset/limit pagination.
