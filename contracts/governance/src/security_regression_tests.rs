@@ -362,3 +362,75 @@ fn sec_009_network_isolation_repeated_reinit_preserves_config() {
     assert_eq!(config_after.min_duration, original_config.min_duration);
     assert_eq!(config_after.max_duration, original_config.max_duration);
 }
+
+// ── SEC-014: multi-asset flash-loan boundary ─────────────────────────────────
+
+/// SEC-014: multi-asset flash-loan safety boundary.
+///
+/// ADR-005 multi-asset voting is not yet implemented, so voting weight is
+/// derived from a single configured token. The boundary that keeps the current
+/// design safe against flash-loan attacks is that the voter's weight is
+/// snapshotted synchronously inside `cast_vote` (via `get_voter_snapshot`) and
+/// then frozen in the vote record. A balance change after the vote — such as
+/// repaying a flash loan or transferring tokens away — cannot retroactively
+/// alter the recorded weight or the proposal tally.
+#[test]
+fn sec_014_flash_loan_balance_change_after_vote_does_not_alter_weight() {
+    let t = setup_env();
+    let voter = Address::generate(&t.env);
+    let token = TokenContractClient::new(&t.env, &t.token_id);
+
+    // Simulate a flash loan: the voter holds a large balance only transiently.
+    let borrowed = 1_000_000_i128;
+    token.mint(&t.admin, &voter, &borrowed);
+    assert_eq!(token.balance(&voter), borrowed);
+
+    let pid = create_test_proposal(&t, &t.admin);
+    t.client.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    // Weight is captured at vote time from the synchronous snapshot.
+    let recorded = t.client.get_vote(&pid, &voter).unwrap();
+    assert_eq!(recorded.weight, borrowed);
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, borrowed);
+
+    // Repay the flash loan: the balance drops to zero after the vote.
+    token.transfer(&voter, &t.admin, &borrowed);
+    assert_eq!(token.balance(&voter), 0);
+
+    // The already-recorded weight and tally must be unaffected by the
+    // post-vote balance change.
+    let after = t.client.get_vote(&pid, &voter).unwrap();
+    assert_eq!(after.weight, borrowed);
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, borrowed);
+}
+
+/// SEC-014: a same-transaction borrow + vote + repay pattern cannot inflate
+/// weight beyond the balance present at the moment `cast_vote` runs, because
+/// the snapshot is taken synchronously within `cast_vote` and a voter can only
+/// vote once per proposal.
+#[test]
+fn sec_014_same_tx_borrow_vote_repay_cannot_inflate_weight() {
+    let t = setup_env();
+    let voter = Address::generate(&t.env);
+    let token = TokenContractClient::new(&t.env, &t.token_id);
+
+    // Borrow a large amount within the same transaction.
+    let borrowed = 500_000_i128;
+    token.mint(&t.admin, &voter, &borrowed);
+
+    let pid = create_test_proposal(&t, &t.admin);
+    t.client.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    // Repay within the same transaction.
+    token.transfer(&voter, &t.admin, &borrowed);
+
+    // A second vote attempt (e.g. after re-borrowing) must be rejected, so the
+    // weight cannot be accumulated across the borrow/repay cycle.
+    let res = t.client.try_cast_vote(&voter, &pid, &Vote::Yes, &None);
+    assert_eq!(res, Err(Ok(ContractError::AlreadyVoted)));
+
+    // The tally reflects exactly the single snapshot taken during cast_vote.
+    let recorded = t.client.get_vote(&pid, &voter).unwrap();
+    assert_eq!(recorded.weight, borrowed);
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, borrowed);
+}
