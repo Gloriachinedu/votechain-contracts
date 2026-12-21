@@ -548,3 +548,34 @@ git diff contracts/*/test_snapshots/
 Commit the updated JSON files together with your code change so reviewers can
 see exactly what the event shape change looks like.
 
+## Updating visual regression baselines
+
+Visual regression tests in `frontend/e2e/visual-regression.spec.ts` compare
+rendered screenshots against committed PNG baselines in
+`frontend/e2e/snapshots/`. CI fails when the rendered output differs from the
+baseline.
+
+### When to update
+
+Update baselines when you intentionally change the UI — layout, colour,
+component redesign, or any other deliberate visual modification. **Never** run
+this workflow to silence an unexpected failure — investigate the root cause
+first.
+
+### How to trigger
+
+1. Go to **GitHub Actions → Update Visual Regression Baselines**.
+2. Click **Run workflow**.
+3. Choose the target `browser` (default: `chromium`). If your change affects
+   all browsers, run the workflow three times — once per browser.
+
+The workflow re-runs the visual regression spec with `--update-snapshots`,
+commits the updated PNGs with the message
+`chore(visual): update visual regression baselines [skip ci]`, and pushes them
+back to your branch automatically.
+
+### Reviewing the diff
+
+Once the workflow completes, review the snapshot diff in your pull request to
+confirm that only the pixels you intended to change were affected.
+
