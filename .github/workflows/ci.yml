@@ -42,6 +42,32 @@ jobs:
       - name: Verify docs/errors.md documents every ContractError variant
         run: bash scripts/check-errors-doc.sh
 
+  sql-injection-audit:
+    name: SQL Injection Audit (SEC-013)
+    runs-on: ubuntu-latest
+    # Runs on every push and pull_request (no path filters) so any newly
+    # introduced unsafe query fails the build.
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-sqlx-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-sqlx-
+            ${{ runner.os }}-cargo-
+      - name: Install sqlx-cli
+        run: cargo install sqlx-cli --no-default-features --features postgres --locked
+      - name: Run SEC-013 SQL injection audit
+        env:
+          SQLX_OFFLINE: "true"
+        run: bash scripts/check-sql-injection.sh
+
   secret-scan:
     name: Secret Scanning (gitleaks)
     runs-on: ubuntu-latest
