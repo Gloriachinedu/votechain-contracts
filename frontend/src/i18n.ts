@@ -20,8 +20,74 @@ const supportedLanguage = typeof navigator !== "undefined" && navigator.language
   ? "en"
   : "en";
 
+const governanceCalendar = {
+  title: "Governance Calendar",
+  subtitle: "Plan around proposal deadlines, voting windows, and parameter-change activations.",
+  timeZone: {
+    label: "Time zone",
+    select: "Select time zone",
+    local: "Local time",
+    utc: "UTC"
+  },
+  filters: {
+    status: {
+      label: "Proposal status",
+      all: "All statuses",
+      draft: "Draft",
+      active: "Active",
+      passed: "Passed",
+      rejected: "Rejected",
+      executed: "Executed",
+      expired: "Expired"
+    },
+    eventType: {
+      label: "Event type",
+      all: "All event types",
+      proposalCreated: "Proposal created",
+      votingStart: "Voting start",
+      votingEnd: "Voting end",
+      parameterActivation: "Parameter activation"
+    }
+  },
+  eventTypes: {
+    proposalCreated: "Proposal created",
+    votingStart: "Voting start",
+    votingEnd: "Voting end",
+    parameterActivation: "Parameter activation"
+  },
+  views: {
+    upcoming: "Upcoming",
+    past: "Past"
+  },
+  event: {
+    viewProposal: "View proposal details",
+    noProposal: "No linked proposal"
+  },
+  empty: {
+    title: "No governance events",
+    description: "There are no governance events matching the selected filters.",
+    upcoming: "No upcoming governance events.",
+    past: "No past governance events."
+  },
+  loading: "Loading governance events…",
+  error: "Unable to load governance events. Please try again."
+};
+
+const resources = {
+  en: {
+    translation: {
+      ...en,
+      governanceCalendar
+    }
+  }
+};
+
+const supportedLanguage = typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("en")
+  ? "en"
+  : "en";
+
 void i18n.use(initReactI18next).init({
-  resources: { en: { translation: en } },
+  resources,
   lng: supportedLanguage,
   fallbackLng: "en",
   interpolation: { escapeValue: false }

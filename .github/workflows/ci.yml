@@ -267,4 +267,17 @@ jobs:
               echo "::error::$pkg branch coverage ${BRANCH_PCT}% is below ${BRANCH_MIN[$pkg]}% threshold"; FAIL=1
             fi
           done
-      - 
+          if [ "$FAIL" -ne 0 ]; then
+            exit 1
+          fi
+      - name: Upload coverage to Codecov
+        # codecov.yml defines the per-area floors (backend >= 80%,
+        # frontend >= 70%, indexer >= 75%); fail_ci_if_error makes a drop
+        # below any floor fail this job.
+        uses: codecov/codecov-action@eaaf4bedf32dbdc6b720b63067d99c4d77d6047d # v3.1.4
+        with:
+          files: lcov.info
+          fail_ci_if_error: true
+          verbose: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}

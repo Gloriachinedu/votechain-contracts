@@ -38,6 +38,9 @@ const GovernanceDashboard = React.lazy(() =>
 const Simulate = React.lazy(() => import('./pages/Simulate'));
 const CreateProposal = React.lazy(() => import('./pages/CreateProposal'));
 const Leaderboard = React.lazy(() => import('./pages/Leaderboard'));
+const GovernanceCalendar = React.lazy(() =>
+  import('./pages/GovernanceCalendar').then((m) => ({ default: m.GovernanceCalendar ?? m.default }))
+);
 const NotFound = React.lazy(() => import('./pages/NotFound'));
 
 /** Updates the document title on route change (issue #16 — browser history / a11y). */
@@ -121,6 +124,16 @@ function AppRoutes() {
                 <ErrorBoundary section="Leaderboard">
                   <PageTitle title="Leaderboard" />
                   <Leaderboard />
+                </ErrorBoundary>
+              }
+            />
+            {/* Issue #797 — Governance calendar */}
+            <Route
+              path="/calendar"
+              element={
+                <ErrorBoundary section="GovernanceCalendar">
+                  <PageTitle title="Governance Calendar" />
+                  <GovernanceCalendar />
                 </ErrorBoundary>
               }
             />
