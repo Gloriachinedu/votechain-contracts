@@ -4648,3 +4648,240 @@ fn test_get_votes_proposal_not_found() {
 }
 
 // ── end Issue #61 ──────────────────────────────────────────────────────────────
+
+// ── #642: admin multisig tests (ADR-007) ──────────────────────────────────────
+
+/// Helper: initialize a governance contract with a multisig admin set.
+fn setup_multisig(
+    env: &Env,
+    client: &GovernanceContractClient,
+    signers: &[Address],
+    threshold: u32,
+) -> Address {
+    let token_id = setup_token(env, &signers[0]);
+    let mut admins: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
+    for s in signers {
+        admins.push_back(s.clone());
+    }
+    client.initialize_multisig(
+        &admins,
+        &threshold,
+        &token_id,
+        &0_i128,
+        &0_u64,
+        &60_u64,
+        &2_592_000_u64,
+        &false,
+        &0_u64,
+        &0_u64,
+        &0_u32,
+    );
+    token_id
+}
+
+/// M-of-N approvals execute the queued admin action.
+#[test]
+fn test_multisig_threshold_acceptance_executes_action() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&s1, &action_id);
+    assert!(!client.paused());
+    client.approve_multisig_action(&s2, &action_id);
+    assert!(client.paused());
+}
+
+/// Fewer than M approvals must not execute the action.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_threshold_rejection() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&s1, &action_id);
+    // Only one approval — executing directly must fail with ThresholdNotMet.
+    client.execute_multisig_action(&s1, &action_id);
+}
+
+/// A signer cannot approve the same action twice.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_duplicate_approval_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&s1, &action_id);
+    // Duplicate approval from the same signer must revert.
+    client.approve_multisig_action(&s1, &action_id);
+}
+
+/// A non-signer cannot approve a multisig action.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_unauthorized_signer_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&outsider, &action_id);
+}
+
+/// An expired multisig action cannot be approved or executed.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_expired_action_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    // Advance past the multisig action expiry window.
+    env.ledger().with_mut(|l| l.timestamp += 7 * 24 * 3600 + 1);
+    client.approve_multisig_action(&s2, &action_id);
+}
+
+/// A single signer cannot bypass the multisig by calling pause directly.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_single_key_cannot_pause() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    client.pause(&s1);
+}
+
+/// A single signer cannot bypass the multisig by calling execute directly.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_single_key_cannot_execute() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    let token_id = setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let voter = Address::generate(&env);
+    let tok = votechain_token::TokenContractClient::new(&env, &token_id);
+    tok.mint(&s1, &voter, &1_000_000_i128);
+    let id = client.create_proposal(
+        &voter,
+        &String::from_str(&env, "Prop"),
+        &String::from_str(&env, "desc"),
+        &100,
+        &3600,
+    );
+    client.cast_vote(&voter, &id, &Vote::Yes, &None);
+    env.ledger().with_mut(|l| l.timestamp += 3601);
+    client.finalise(&id);
+
+    // Single signer attempting to execute directly must be rejected.
+    client.execute(&s1, &id);
+}
+
+/// A single signer cannot bypass the multisig by calling cancel directly.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_single_key_cannot_cancel() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let proposer = Address::generate(&env);
+    let id = client.create_proposal(
+        &proposer,
+        &String::from_str(&env, "Prop"),
+        &String::from_str(&env, "desc"),
+        &100,
+        &3600,
+    );
+    client.cancel(&s1, &id);
+}
+
+/// initialize_multisig rejects a threshold of zero.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_initialize_multisig_zero_threshold_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1, s2], 0);
+}
+
+/// initialize_multisig rejects a threshold greater than the signer count.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_initialize_multisig_threshold_exceeds_signers_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1, s2], 3);
+}
+
+/// initialize_multisig rejects an empty signer set.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_initialize_multisig_empty_signers_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let token_id = setup_token(&env, &Address::generate(&env));
+    let admins: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&env);
+    client.initialize_multisig(
+        &admins,
+        &1,
+        &token_id,
+        &0_i128,
+        &0_u64,
+        &60_u64,
+        &2_592_000_u64,
+        &false,
+        &0_u64,
+        &0_u64,
+        &0_u32,
+    );
+}
+
+// ── end #642 ──────────────────────────────────────────────────────────────────

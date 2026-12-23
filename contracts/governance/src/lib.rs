@@ -42,7 +42,7 @@ mod test_factories;
 #[cfg(test)]
 mod test_migration;
 
-use soroban_sdk::{contract, contractclient, contractimpl, token, Address, Env, String, Vec};
+use soroban_sdk::{contract, contractclient, contractimpl, token, Address, BytesN, Env, String, Vec};
 use types::{ConfigKey, ContractConfig, ContractError, ContractState, ProposalState, ProposalType, Proposal, ProposalTemplate, TemplateProposalParams, Vote, VoteRecord};
 use storage::{
     clear_delegation, clear_pending_admin, count_active_proposals, decrement_active_proposals,
@@ -97,6 +97,44 @@ const ZERO_ADDRESS: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
 // SEC-003: Maximum buffer size for byte-level string validation (matches MAX_DESC_LEN).
 const MAX_VALIDATE_BUF: usize = 1024;
+
+// ADR-007: Multisig admin bounds.
+/// Maximum number of signers allowed in a multisig admin set.
+const MAX_MULTISIG_SIGNERS: u32 = 10;
+/// Default lifetime of a pending multisig action (24 hours) when `expiry_secs == 0`.
+const DEFAULT_MULTISIG_ACTION_EXPIRY: u64 = 86_400;
+
+/// ADR-007: Admin actions that can be proposed and executed through the
+/// multisig approval flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultisigAction {
+    /// Pause the contract.
+    Pause,
+    /// Unpause the contract.
+    Unpause,
+    /// Execute a passed proposal.
+    Execute(u64),
+    /// Cancel an active proposal.
+    Cancel(u64),
+    /// Update the quorum of an active proposal.
+    UpdateQuorum(u64, i128),
+    /// Propose a two-step admin transfer to the given address.
+    ProposeAdminTransfer(Address, u64),
+    /// Accept a pending admin transfer (executed by the multisig itself).
+    AcceptAdminTransfer,
+}
+
+/// ADR-007: A pending multisig action awaiting approvals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigActionRecord {
+    pub id: u64,
+    pub action: MultisigAction,
+    pub proposer: Address,
+    pub approvals: Vec<Address>,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub executed: bool,
+}
 
 /// SEC-003: Validates that a Soroban `String` contains only printable UTF-8 bytes.
 ///
@@ -677,23 +715,9 @@ impl GovernanceContract {
         if get_admin(&env)? != admin {
             return Err(ContractError::NotAdmin);
         }
-        let mut proposal = load_proposal(&env, proposal_id)?;
-        if proposal.state != ProposalState::Passed {
-            return Err(ContractError::ProposalNotPassed);
-        }
-        if env.ledger().timestamp() < proposal.execute_after {
-            return Err(ContractError::TimelockNotExpired);
-        }
-
-        // Apply parameter changes if this is a ParameterChange proposal
-        if let ProposalType::ParameterChange { key, value } = &proposal.proposal_type {
-            Self::apply_parameter_change(&env, key, *value)?;
-        }
-
-        proposal.state = ProposalState::Executed;
-        save_proposal(&env, &proposal);
-        events::proposal_executed(&env, proposal_id);
-        Ok(())
+        // ADR-007: when multisig is enabled, a single key cannot execute.
+        Self::require_single_admin_allowed(&env)?;
+        Self::execute_internal(&env, proposal_id)
     }
 
     /// Emergency override for parameter changes. Only the admin may call this.
@@ -775,15 +799,9 @@ impl GovernanceContract {
         if get_admin(&env)? != admin {
             return Err(ContractError::NotAdmin);
         }
-        let mut proposal = load_proposal(&env, proposal_id)?;
-        if proposal.state != ProposalState::Active {
-            return Err(ContractError::ProposalNotActive);
-        }
-        proposal.state = ProposalState::Cancelled;
-        save_proposal(&env, &proposal);
-        decrement_active_proposals(&env);
-        events::proposal_cancelled(&env, proposal_id);
-        Ok(())
+        // ADR-007: when multisig is enabled, a single key cannot cancel.
+        Self::require_single_admin_allowed(&env)?;
+        Self::cancel_internal(&env, proposal_id)
     }
 
     /// Updates the quorum threshold of an active proposal. Only the admin may call this.
@@ -822,31 +840,9 @@ impl GovernanceContract {
         if get_admin(&env)? != admin {
             return Err(ContractError::NotAdmin);
         }
-        if new_quorum <= 0 {
-            return Err(ContractError::InvalidQuorum);
-        }
-        let mut proposal = load_proposal(&env, proposal_id)?;
-        if proposal.state != ProposalState::Active {
-            return Err(ContractError::ProposalNotActive);
-        }
-        // Issue #257: Enforce the minimum quorum floor (MIN_QUORUM_BPS).
-        // The floor is calculated from the supply snapshot taken at proposal
-        // creation so the threshold remains deterministic.
-        let bps = get_min_quorum_bps(&env) as i128;
-        let floor = (proposal.supply_snapshot * bps + 9_999) / 10_000; // ceiling division
-        if new_quorum < floor {
-            return Err(ContractError::QuorumBelowFloor);
-        }
-        // #56: Bound the new quorum by the supply snapshot taken at proposal creation.
-        // This anchors the validation to the supply that was available when voters
-        // committed to this proposal, making quorum achievability deterministic.
-        if new_quorum > proposal.supply_snapshot {
-            return Err(ContractError::QuorumExceedsSupply);
-        }
-        proposal.quorum = new_quorum;
-        save_proposal(&env, &proposal);
-        events::quorum_updated(&env, proposal_id, new_quorum);
-        Ok(())
+        // ADR-007: when multisig is enabled, a single key cannot update quorum.
+        Self::require_single_admin_allowed(&env)?;
+        Self::update_quorum_internal(&env, proposal_id, new_quorum)
     }
 
     /// Extends the voting period of an active proposal that is close to its deadline.
@@ -1054,6 +1050,410 @@ impl GovernanceContract {
         storage::get_max_active_proposals(&env)
     }
 
+    // -------------------------------------------------------------------------
+    // Multisig admin API (ADR-007, issue #642)
+    // -------------------------------------------------------------------------
+
+    /// Initialises the contract with an M-of-N multisig admin set.
+    ///
+    /// Every signer in `admins` must authorise this call, so the multisig set
+    /// cannot be installed by a single key. Once enabled, privileged admin
+    /// actions (`pause`, `unpause`, `execute`, `cancel`, `update_quorum`,
+    /// `transfer_admin`, `propose_admin_transfer`, `accept_admin_transfer`)
+    /// return [`ContractError::MultisigRequired`] and must instead go through
+    /// [`propose_multisig_action`] / [`approve_multisig_action`] /
+    /// [`execute_multisig_action`].
+    ///
+    /// # Errors
+    /// - [`ContractError::AlreadyInitialized`] if the contract is already initialised.
+    /// - [`ContractError::InvalidAddress`] if any signer or the voting token is the zero address.
+    /// - [`ContractError::InvalidMultisigConfig`] if `admins` is empty, has more than
+    ///   [`MAX_MULTISIG_SIGNERS`] entries, contains duplicates, or `threshold` is not in
+    ///   `1..=admins.len()`.
+    pub fn initialize_multisig(
+        env: Env,
+        admins: Vec<Address>,
+        threshold: u32,
+        voting_token: Address,
+        min_proposal_balance: i128,
+        proposal_cooldown: u64,
+        min_duration: u64,
+        max_duration: u64,
+        restrict_admin_vote: bool,
+        timelock_duration: u64,
+        max_active_proposals: u64,
+        min_quorum_bps: u32,
+    ) -> Result<(), ContractError> {
+        // SEC-005: auth first — every signer must authorise the multisig setup.
+        for signer in admins.iter() {
+            signer.require_auth();
+        }
+        // SEC-004: reject zero addresses.
+        require_non_zero_address(&env, &voting_token)?;
+        for signer in admins.iter() {
+            require_non_zero_address(&env, &signer)?;
+        }
+        if is_initialized(&env) {
+            return Err(ContractError::AlreadyInitialized);
+        }
+
+        let n = admins.len();
+        if n == 0 || n > MAX_MULTISIG_SIGNERS {
+            return Err(ContractError::InvalidMultisigConfig);
+        }
+        if threshold == 0 || threshold > n {
+            return Err(ContractError::InvalidMultisigConfig);
+        }
+        // Reject duplicate signers so the threshold cannot be inflated by the same key.
+        for i in 0..n {
+            let a = admins.get(i).unwrap();
+            for j in (i + 1)..n {
+                if admins.get(j).unwrap() == a {
+                    return Err(ContractError::InvalidMultisigConfig);
+                }
+            }
+        }
+
+        // Store the multisig configuration.
+        env.storage().instance().set(&DataKey::MultisigAdmins, &admins);
+        env.storage().instance().set(&DataKey::MultisigThreshold, &threshold);
+        env.storage().instance().set(&DataKey::MultisigEnabled, &true);
+        env.storage().instance().set(&DataKey::MultisigActionCount, &0u64);
+
+        // The first signer is recorded as the nominal admin for read-only config
+        // reporting; privileged paths are gated by `MultisigEnabled`.
+        let nominal_admin = admins.get(0).unwrap();
+        set_admin(&env, &nominal_admin);
+        set_voting_token(&env, &voting_token);
+        if min_proposal_balance > 0 {
+            set_min_proposal_balance(&env, min_proposal_balance);
+        }
+        if proposal_cooldown > 0 {
+            set_proposal_cooldown(&env, proposal_cooldown);
+        }
+        set_min_duration(&env, min_duration);
+        set_max_duration(&env, max_duration);
+        set_restrict_admin_vote(&env, restrict_admin_vote);
+        if timelock_duration > 0 {
+            set_timelock_duration(&env, timelock_duration);
+        }
+        if max_active_proposals > 0 {
+            set_max_active_proposals(&env, max_active_proposals);
+        }
+        if min_quorum_bps > 0 {
+            set_min_quorum_bps(&env, min_quorum_bps);
+        }
+        set_version(&env, (1, 0, 0));
+        set_contract_state(&env, &ContractState::Ready);
+        events::contract_initialized(&env, &nominal_admin);
+        Ok(())
+    }
+
+    /// Returns whether the multisig admin path is enabled.
+    pub fn is_multisig_enabled(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::MultisigEnabled)
+            .unwrap_or(false)
+    }
+
+    /// Returns the configured multisig signers and threshold `(admins, threshold)`.
+    pub fn get_multisig_config(env: Env) -> (Vec<Address>, u32) {
+        let admins: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::MultisigAdmins)
+            .unwrap_or_else(|| Vec::new(&env));
+        let threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MultisigThreshold)
+            .unwrap_or(0);
+        (admins, threshold)
+    }
+
+    /// Proposes a privileged admin action for multisig approval.
+    ///
+    /// The proposer must be a configured signer. The proposal is automatically
+    /// counted as the proposer's approval. The action expires after `expiry_secs`
+    /// seconds (default 24 h when `0`).
+    ///
+    /// # Returns
+    /// The numeric ID of the pending multisig action.
+    ///
+    /// # Errors
+    /// - [`ContractError::MultisigNotEnabled`] if the multisig path is not enabled.
+    /// - [`ContractError::NotMultisigSigner`] if `proposer` is not a configured signer.
+    /// - [`ContractError::ContractPaused`] if the contract is paused.
+    pub fn propose_multisig_action(
+        env: Env,
+        proposer: Address,
+        action: MultisigAction,
+        expiry_secs: u64,
+    ) -> Result<u64, ContractError> {
+        proposer.require_auth();
+        require_non_zero_address(&env, &proposer)?;
+        if !Self::is_multisig_enabled(&env) {
+            return Err(ContractError::MultisigNotEnabled);
+        }
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+        let admins = Self::multisig_admins(&env);
+        if !admins.contains(&proposer) {
+            return Err(ContractError::NotMultisigSigner);
+        }
+
+        let now = env.ledger().timestamp();
+        let lifetime = if expiry_secs == 0 {
+            DEFAULT_MULTISIG_ACTION_EXPIRY
+        } else {
+            expiry_secs
+        };
+        let expires_at = now
+            .checked_add(lifetime)
+            .ok_or(ContractError::InvalidMultisigConfig)?;
+
+        let id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MultisigActionCount)
+            .unwrap_or(0)
+            + 1;
+        env.storage().instance().set(&DataKey::MultisigActionCount, &id);
+
+        let mut approvals = Vec::new(&env);
+        approvals.push_back(proposer.clone());
+
+        let record = MultisigActionRecord {
+            id,
+            action,
+            proposer: proposer.clone(),
+            approvals,
+            created_at: now,
+            expires_at,
+            executed: false,
+        };
+        env.storage().persistent().set(&DataKey::MultisigAction(id), &record);
+        Ok(id)
+    }
+
+    /// Adds a signer's approval to a pending multisig action.
+    ///
+    /// # Errors
+    /// - [`ContractError::MultisigNotEnabled`] if the multisig path is not enabled.
+    /// - [`ContractError::NotMultisigSigner`] if `signer` is not a configured signer.
+    /// - [`ContractError::MultisigActionNotFound`] if `action_id` does not exist.
+    /// - [`ContractError::MultisigActionExpired`] if the action has expired.
+    /// - [`ContractError::MultisigActionAlreadyExecuted`] if the action was already executed.
+    /// - [`ContractError::AlreadyApproved`] if `signer` has already approved this action.
+    pub fn approve_multisig_action(
+        env: Env,
+        signer: Address,
+        action_id: u64,
+    ) -> Result<(), ContractError> {
+        signer.require_auth();
+        require_non_zero_address(&env, &signer)?;
+        if !Self::is_multisig_enabled(&env) {
+            return Err(ContractError::MultisigNotEnabled);
+        }
+        let admins = Self::multisig_admins(&env);
+        if !admins.contains(&signer) {
+            return Err(ContractError::NotMultisigSigner);
+        }
+
+        let mut record: MultisigActionRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MultisigAction(action_id))
+            .ok_or(ContractError::MultisigActionNotFound)?;
+        if record.executed {
+            return Err(ContractError::MultisigActionAlreadyExecuted);
+        }
+        if env.ledger().timestamp() > record.expires_at {
+            return Err(ContractError::MultisigActionExpired);
+        }
+        if record.approvals.contains(&signer) {
+            return Err(ContractError::AlreadyApproved);
+        }
+        record.approvals.push_back(signer);
+        env.storage().persistent().set(&DataKey::MultisigAction(action_id), &record);
+        Ok(())
+    }
+
+    /// Executes a multisig action once at least `threshold` distinct signers have approved.
+    ///
+    /// # Errors
+    /// - [`ContractError::MultisigNotEnabled`] if the multisig path is not enabled.
+    /// - [`ContractError::MultisigActionNotFound`] if `action_id` does not exist.
+    /// - [`ContractError::MultisigActionExpired`] if the action has expired.
+    /// - [`ContractError::MultisigActionAlreadyExecuted`] if the action was already executed.
+    /// - [`ContractError::MultisigThresholdNotMet`] if fewer than `threshold` approvals exist.
+    pub fn execute_multisig_action(env: Env, action_id: u64) -> Result<(), ContractError> {
+        if !Self::is_multisig_enabled(&env) {
+            return Err(ContractError::MultisigNotEnabled);
+        }
+        let mut record: MultisigActionRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MultisigAction(action_id))
+            .ok_or(ContractError::MultisigActionNotFound)?;
+        if record.executed {
+            return Err(ContractError::MultisigActionAlreadyExecuted);
+        }
+        if env.ledger().timestamp() > record.expires_at {
+            return Err(ContractError::MultisigActionExpired);
+        }
+        let threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MultisigThreshold)
+            .unwrap_or(0);
+        if record.approvals.len() < threshold {
+            return Err(ContractError::MultisigThresholdNotMet);
+        }
+
+        // Mark executed before dispatching to prevent re-entrancy.
+        record.executed = true;
+        env.storage().persistent().set(&DataKey::MultisigAction(action_id), &record);
+
+        let nominal_admin = get_admin(&env)?;
+        match record.action.clone() {
+            MultisigAction::Pause => {
+                set_paused(&env, true);
+                events::contract_paused(&env, &nominal_admin);
+            }
+            MultisigAction::Unpause => {
+                if !is_paused(&env) {
+                    return Err(ContractError::NotPaused);
+                }
+                set_paused(&env, false);
+                events::contract_unpaused(&env, &nominal_admin);
+            }
+            MultisigAction::Execute(proposal_id) => {
+                Self::execute_internal(&env, proposal_id)?;
+            }
+            MultisigAction::Cancel(proposal_id) => {
+                Self::cancel_internal(&env, proposal_id)?;
+            }
+            MultisigAction::UpdateQuorum(proposal_id, new_quorum) => {
+                Self::update_quorum_internal(&env, proposal_id, new_quorum)?;
+            }
+            MultisigAction::ProposeAdminTransfer(new_admin, window_secs) => {
+                require_non_zero_address(&env, &new_admin)?;
+                if window_secs != 0 && window_secs < MIN_TRANSFER_WINDOW {
+                    return Err(ContractError::TransferWindowTooShort);
+                }
+                let window = if window_secs == 0 { 172_800 } else { window_secs };
+                let expiry = env.ledger().timestamp() + window;
+                set_pending_admin(&env, &new_admin);
+                set_admin_transfer_expiry(&env, expiry);
+                events::admin_transfer_proposed(&env, &nominal_admin, &new_admin, expiry);
+            }
+            MultisigAction::AcceptAdminTransfer => {
+                let pending = get_pending_admin(&env).ok_or(ContractError::PendingAdminNotSet)?;
+                if env.ledger().timestamp() > get_admin_transfer_expiry(&env) {
+                    clear_pending_admin(&env);
+                    return Err(ContractError::AdminTransferExpired);
+                }
+                set_admin(&env, &pending);
+                clear_pending_admin(&env);
+                events::admin_transferred(&env, &nominal_admin, &pending);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a pending multisig action by ID.
+    pub fn get_multisig_action(env: Env, action_id: u64) -> Result<MultisigActionRecord, ContractError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MultisigAction(action_id))
+            .ok_or(ContractError::MultisigActionNotFound)
+    }
+
+    fn multisig_admins(env: &Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::MultisigAdmins)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    /// ADR-007: Rejects direct single-key admin calls when the multisig path is enabled.
+    fn require_single_admin_allowed(env: &Env) -> Result<(), ContractError> {
+        if Self::is_multisig_enabled(env) {
+            return Err(ContractError::MultisigRequired);
+        }
+        Ok(())
+    }
+
+    /// Internal execute logic shared by the single-admin and multisig paths.
+    fn execute_internal(env: &Env, proposal_id: u64) -> Result<(), ContractError> {
+        if is_paused(env) {
+            return Err(ContractError::ContractPaused);
+        }
+        let mut proposal = load_proposal(env, proposal_id)?;
+        if proposal.state != ProposalState::Passed {
+            return Err(ContractError::ProposalNotPassed);
+        }
+        if env.ledger().timestamp() < proposal.execute_after {
+            return Err(ContractError::TimelockNotExpired);
+        }
+        if let ProposalType::ParameterChange { key, value } = &proposal.proposal_type {
+            Self::apply_parameter_change(env, key, *value)?;
+        }
+        proposal.state = ProposalState::Executed;
+        save_proposal(env, &proposal);
+        events::proposal_executed(env, proposal_id);
+        Ok(())
+    }
+
+    /// Internal cancel logic shared by the single-admin and multisig paths.
+    fn cancel_internal(env: &Env, proposal_id: u64) -> Result<(), ContractError> {
+        if is_paused(env) {
+            return Err(ContractError::ContractPaused);
+        }
+        let mut proposal = load_proposal(env, proposal_id)?;
+        if proposal.state != ProposalState::Active {
+            return Err(ContractError::ProposalNotActive);
+        }
+        proposal.state = ProposalState::Cancelled;
+        save_proposal(env, &proposal);
+        decrement_active_proposals(env);
+        events::proposal_cancelled(env, proposal_id);
+        Ok(())
+    }
+
+    /// Internal update_quorum logic shared by the single-admin and multisig paths.
+    fn update_quorum_internal(
+        env: &Env,
+        proposal_id: u64,
+        new_quorum: i128,
+    ) -> Result<(), ContractError> {
+        if is_paused(env) {
+            return Err(ContractError::ContractPaused);
+        }
+        if new_quorum <= 0 {
+            return Err(ContractError::InvalidQuorum);
+        }
+        let mut proposal = load_proposal(env, proposal_id)?;
+        if proposal.state != ProposalState::Active {
+            return Err(ContractError::ProposalNotActive);
+        }
+        let bps = get_min_quorum_bps(env) as i128;
+        let floor = (proposal.supply_snapshot * bps + 9_999) / 10_000;
+        if new_quorum < floor {
+            return Err(ContractError::QuorumBelowFloor);
+        }
+        if new_quorum > proposal.supply_snapshot {
+            return Err(ContractError::QuorumExceedsSupply);
+        }
+        proposal.quorum = new_quorum;
+        save_proposal(env, &proposal);
+        events::quorum_updated(env, proposal_id, new_quorum);
+        Ok(())
+    }
+
     /// Updates the mandatory timelock delay between a proposal passing and its execution.
     ///
     /// The new duration applies **only to proposals created after this call**.  Proposals that
@@ -1117,6 +1517,8 @@ impl GovernanceContract {
         if get_admin(&env)? != admin {
             return Err(ContractError::NotAdmin);
         }
+        // ADR-007: when multisig is enabled, a single key cannot transfer admin.
+        Self::require_single_admin_allowed(&env)?;
         set_admin(&env, &new_admin);
         events::admin_transferred(&env, &admin, &new_admin);
         Ok(())
@@ -1152,6 +1554,8 @@ impl GovernanceContract {
         if get_admin(&env)? != admin {
             return Err(ContractError::NotAdmin);
         }
+        // ADR-007: when multisig is enabled, a single key cannot propose a transfer.
+        Self::require_single_admin_allowed(&env)?;
         // Enforce minimum transfer window to absorb ledger-timestamp clock drift.
         // window_secs == 0 uses the default (172_800 s = 48 h), which is well above
         // the minimum, so we only validate non-zero explicit values.
@@ -1187,6 +1591,8 @@ impl GovernanceContract {
         if is_paused(&env) {
             return Err(ContractError::ContractPaused);
         }
+        // ADR-007: when multisig is enabled, a single key cannot accept a transfer.
+        Self::require_single_admin_allowed(&env)?;
         let pending = get_pending_admin(&env).ok_or(ContractError::PendingAdminNotSet)?;
         if pending != new_admin {
             return Err(ContractError::NotPendingAdmin);
@@ -1221,6 +1627,8 @@ impl GovernanceContract {
         if get_admin(&env)? != admin {
             return Err(ContractError::NotAdmin);
         }
+        // ADR-007: when multisig is enabled, a single key cannot pause.
+        Self::require_single_admin_allowed(&env)?;
         set_paused(&env, true);
         // Clear any outstanding announcement — the pause is already in effect.
         clear_pending_pause(&env);
@@ -1326,6 +1734,8 @@ impl GovernanceContract {
         if get_admin(&env)? != admin {
             return Err(ContractError::NotAdmin);
         }
+        // ADR-007: when multisig is enabled, a single key cannot unpause.
+        Self::require_single_admin_allowed(&env)?;
         if !is_paused(&env) {
             return Err(ContractError::NotPaused);
         }
@@ -1352,7 +1762,7 @@ impl GovernanceContract {
     pub fn proposal_count(env: Env) -> u64 {
         env.storage()
             .instance()
-            .get(&DataKey::ProposalCount)
+            .get(&storage::DataKey::ProposalCount)
             .unwrap_or(0)
     }
 
@@ -1422,7 +1832,7 @@ impl GovernanceContract {
         let total = env
             .storage()
             .instance()
-            .get(&DataKey::ProposalCount)
+            .get(&storage::DataKey::ProposalCount)
             .unwrap_or(0);
 
         if offset >= total {
