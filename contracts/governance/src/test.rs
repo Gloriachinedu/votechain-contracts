@@ -793,6 +793,142 @@ fn test_extend_voting_inactive_proposal_reverts() {
 
 // ── end issue #105 ─────────────────────────────────────────────────────────────
 
+// ── timelock-extend (queue) mechanism for passed proposals ────────────────────
+//
+// Documents and tests the extend flow for passed proposals whose timelock needs
+// extension. A proposal may be extended at most once across its lifecycle
+// (shared `ProposalExtended` flag) and a single extension is capped at 30 days,
+// so execution cannot be delayed indefinitely.
+
+/// Create a `Passed` proposal with the given `timelock` configured before
+/// finalisation (so `execute_after = finalise_time + timelock`).
+///
+/// Uses the shared test env: quorum 100, voting duration 3600s, one Yes vote of
+/// weight 100 so the proposal passes.
+fn pass_proposal_with_timelock(t: &crate::test_helpers::TestEnv, timelock: u64) -> u64 {
+    if timelock > 0 {
+        t.client.update_timelock(&t.admin, &timelock);
+    }
+    let proposer = Address::generate(&t.env);
+    let voter = Address::generate(&t.env);
+    let id = create_test_proposal(t, &proposer);
+    mint_and_vote(t, &voter, id, Vote::Yes, 100);
+    // Advance past end_time (default 3600s), then finalise → Passed.
+    t.env.ledger().with_mut(|l| l.timestamp += 3601);
+    t.client.finalise(&id);
+    id
+}
+
+/// Extending the timelock of a passed proposal pushes `execute_after` further out.
+#[test]
+fn test_extend_timelock_success() {
+    let t = setup_env();
+    let id = pass_proposal_with_timelock(&t, 3600);
+    let before = t.client.get_proposal(&id);
+    assert_eq!(before.state, ProposalState::Passed);
+
+    t.client.extend_timelock(&t.admin, &id, &1800);
+
+    let after = t.client.get_proposal(&id);
+    assert_eq!(after.execute_after, before.execute_after + 1800);
+    assert_eq!(after.state, ProposalState::Passed);
+}
+
+/// A passed proposal remains blocked from execution until the extended time.
+#[test]
+fn test_extend_timelock_delays_execution() {
+    let t = setup_env();
+    let id = pass_proposal_with_timelock(&t, 3600);
+    // Extend by 1800s: execution now requires reaching the later timestamp.
+    t.client.extend_timelock(&t.admin, &id, &1800);
+    let p = t.client.get_proposal(&id);
+    // Move to just before the extended deadline — still not executable.
+    t.env.ledger().with_mut(|l| l.timestamp = p.execute_after - 1);
+    let res = t.client.try_execute(&t.admin, &id);
+    assert!(res.is_err());
+}
+
+/// Only the admin may extend a passed proposal's timelock.
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_extend_timelock_non_admin_reverts() {
+    let t = setup_env();
+    let id = pass_proposal_with_timelock(&t, 3600);
+    let non_admin = Address::generate(&t.env);
+    t.client.extend_timelock(&non_admin, &id, &1800);
+}
+
+/// A zero extension is meaningless and must revert.
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_extend_timelock_zero_seconds_reverts() {
+    let t = setup_env();
+    let id = pass_proposal_with_timelock(&t, 3600);
+    t.client.extend_timelock(&t.admin, &id, &0);
+}
+
+/// A single extension is capped at 30 days to prevent indefinite delay.
+#[test]
+#[should_panic(expected = "Error(Contract, #21)")]
+fn test_extend_timelock_exceeding_cap_reverts() {
+    let t = setup_env();
+    let id = pass_proposal_with_timelock(&t, 3600);
+    // Cap is 2_592_000s (30 days); request one second over it.
+    t.client.extend_timelock(&t.admin, &id, &2_592_001);
+}
+
+/// The timelock can only be extended on a proposal that has already passed.
+#[test]
+#[should_panic(expected = "Error(Contract, #12)")]
+fn test_extend_timelock_active_proposal_reverts() {
+    let t = setup_env();
+    let proposer = Address::generate(&t.env);
+    let id = create_test_proposal(&t, &proposer); // still Active
+    t.client.extend_timelock(&t.admin, &id, &1800);
+}
+
+/// Once executed, a proposal is no longer `Passed` and cannot be extended.
+#[test]
+#[should_panic(expected = "Error(Contract, #12)")]
+fn test_extend_timelock_after_execute_reverts() {
+    let t = setup_env();
+    let id = pass_proposal_with_timelock(&t, 3600);
+    // Advance past the timelock and execute the proposal.
+    t.env.ledger().with_mut(|l| l.timestamp += 3601);
+    t.client.execute(&t.admin, &id);
+    t.client.extend_timelock(&t.admin, &id, &1800);
+}
+
+/// Double-extend is rejected: the timelock may be extended only once.
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")]
+fn test_extend_timelock_double_extend_reverts() {
+    let t = setup_env();
+    let id = pass_proposal_with_timelock(&t, 3600);
+    t.client.extend_timelock(&t.admin, &id, &1800);
+    // Second extension on the same proposal must revert with AlreadyExtended.
+    t.client.extend_timelock(&t.admin, &id, &1800);
+}
+
+/// A voting-period extension also consumes the one-shot extension budget, so a
+/// proposal cannot be extended during voting *and* again after it passes.
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")]
+fn test_extend_timelock_after_voting_extension_reverts() {
+    let t = setup_env();
+    let proposer = Address::generate(&t.env);
+    let voter = Address::generate(&t.env);
+    let id = create_test_proposal(&t, &proposer);
+    // Extend the voting period once while the proposal is still Active.
+    t.client.extend_voting(&t.admin, &id, &600);
+    // Then let it pass.
+    mint_and_vote(&t, &voter, id, Vote::Yes, 100);
+    t.env.ledger().with_mut(|l| l.timestamp += 4201);
+    t.client.finalise(&id);
+    // The shared flag means the timelock cannot be extended as well.
+    t.client.extend_timelock(&t.admin, &id, &1800);
+}
+
 // ── storage persistence tests ─────────────────────────────────────────────────
 
 #[test]
@@ -2130,6 +2266,102 @@ fn test_unpause_emits_event() {
         "expected unpaused event to be emitted"
     );
 }
+
+// ── #643: timelock-gated emergency pause tests ────────────────────────────────
+
+/// announce_pause emits the "pause_ann" event carrying the admin and the
+/// timestamp at which the pause may be enacted.
+#[test]
+fn test_announce_pause_emits_event_with_admin_and_enact_after() {
+    let t = setup_env();
+    let now = t.env.ledger().timestamp();
+    t.client.announce_pause(&t.admin);
+
+    let events = t.env.events().all();
+    assert!(
+        events.iter().any(|(_, topics, data)| {
+            topics == (symbol_short!("pause_ann"),).into_val(&t.env)
+                && <(Address, u64)>::try_from_val(&t.env, &data).ok()
+                    == Some((t.admin.clone(), now + PAUSE_TIMELOCK))
+        }),
+        "expected 'pause_ann' event with admin and enact-after timestamp"
+    );
+}
+
+/// enact_pause before the timelock elapses reverts with the timelock error.
+#[test]
+#[should_panic(expected = "Error(Contract, #29)")]
+fn test_enact_pause_before_timelock_reverts() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    // Timelock has not elapsed yet — must revert.
+    t.client.enact_pause(&t.admin);
+}
+
+/// enact_pause after the timelock sets the contract paused and emits the
+/// "paused" alert event.
+#[test]
+fn test_enact_pause_after_timelock_pauses_and_emits_event() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    t.env.ledger().with_mut(|l| l.timestamp += PAUSE_TIMELOCK);
+
+    t.client.enact_pause(&t.admin);
+    assert!(t.client.paused());
+
+    let events = t.env.events().all();
+    assert!(
+        events
+            .iter()
+            .any(|(_, topics, _)| { topics == (symbol_short!("paused"),).into_val(&t.env) }),
+        "expected 'paused' alert event to be emitted on enact_pause"
+    );
+}
+
+/// Non-admin callers are rejected for announce_pause.
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_announce_pause_non_admin_reverts() {
+    let t = setup_env();
+    let attacker = Address::generate(&t.env);
+    t.client.announce_pause(&attacker);
+}
+
+/// Non-admin callers are rejected for enact_pause.
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_enact_pause_non_admin_reverts() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    t.env.ledger().with_mut(|l| l.timestamp += PAUSE_TIMELOCK);
+    let attacker = Address::generate(&t.env);
+    t.client.enact_pause(&attacker);
+}
+
+/// After unpause the contract is usable again (proposal creation succeeds).
+#[test]
+fn test_unpause_after_timelocked_pause_restores_usability() {
+    let t = setup_env();
+    t.client.announce_pause(&t.admin);
+    t.env.ledger().with_mut(|l| l.timestamp += PAUSE_TIMELOCK);
+    t.client.enact_pause(&t.admin);
+    assert!(t.client.paused());
+
+    t.client.unpause(&t.admin);
+    assert!(!t.client.paused());
+
+    let proposer = Address::generate(&t.env);
+    let id = t.client.create_proposal(
+        &proposer,
+        &String::from_str(&t.env, "After unpause"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+    );
+    assert_eq!(t.client.get_proposal(&id).state, ProposalState::Active);
+}
+
+// ── end #643 ──────────────────────────────────────────────────────────────────
 
 // ── end SEC-018 ───────────────────────────────────────────────────────────────
 
@@ -4416,3 +4648,240 @@ fn test_get_votes_proposal_not_found() {
 }
 
 // ── end Issue #61 ──────────────────────────────────────────────────────────────
+
+// ── #642: admin multisig tests (ADR-007) ──────────────────────────────────────
+
+/// Helper: initialize a governance contract with a multisig admin set.
+fn setup_multisig(
+    env: &Env,
+    client: &GovernanceContractClient,
+    signers: &[Address],
+    threshold: u32,
+) -> Address {
+    let token_id = setup_token(env, &signers[0]);
+    let mut admins: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
+    for s in signers {
+        admins.push_back(s.clone());
+    }
+    client.initialize_multisig(
+        &admins,
+        &threshold,
+        &token_id,
+        &0_i128,
+        &0_u64,
+        &60_u64,
+        &2_592_000_u64,
+        &false,
+        &0_u64,
+        &0_u64,
+        &0_u32,
+    );
+    token_id
+}
+
+/// M-of-N approvals execute the queued admin action.
+#[test]
+fn test_multisig_threshold_acceptance_executes_action() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&s1, &action_id);
+    assert!(!client.paused());
+    client.approve_multisig_action(&s2, &action_id);
+    assert!(client.paused());
+}
+
+/// Fewer than M approvals must not execute the action.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_threshold_rejection() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&s1, &action_id);
+    // Only one approval — executing directly must fail with ThresholdNotMet.
+    client.execute_multisig_action(&s1, &action_id);
+}
+
+/// A signer cannot approve the same action twice.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_duplicate_approval_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&s1, &action_id);
+    // Duplicate approval from the same signer must revert.
+    client.approve_multisig_action(&s1, &action_id);
+}
+
+/// A non-signer cannot approve a multisig action.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_unauthorized_signer_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    client.approve_multisig_action(&outsider, &action_id);
+}
+
+/// An expired multisig action cannot be approved or executed.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_expired_action_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let action_id = client.propose_multisig_action(&s1, &MultisigAction::Pause);
+    // Advance past the multisig action expiry window.
+    env.ledger().with_mut(|l| l.timestamp += 7 * 24 * 3600 + 1);
+    client.approve_multisig_action(&s2, &action_id);
+}
+
+/// A single signer cannot bypass the multisig by calling pause directly.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_single_key_cannot_pause() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    client.pause(&s1);
+}
+
+/// A single signer cannot bypass the multisig by calling execute directly.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_single_key_cannot_execute() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    let token_id = setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let voter = Address::generate(&env);
+    let tok = votechain_token::TokenContractClient::new(&env, &token_id);
+    tok.mint(&s1, &voter, &1_000_000_i128);
+    let id = client.create_proposal(
+        &voter,
+        &String::from_str(&env, "Prop"),
+        &String::from_str(&env, "desc"),
+        &100,
+        &3600,
+    );
+    client.cast_vote(&voter, &id, &Vote::Yes, &None);
+    env.ledger().with_mut(|l| l.timestamp += 3601);
+    client.finalise(&id);
+
+    // Single signer attempting to execute directly must be rejected.
+    client.execute(&s1, &id);
+}
+
+/// A single signer cannot bypass the multisig by calling cancel directly.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_multisig_single_key_cannot_cancel() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1.clone(), s2.clone(), s3.clone()], 2);
+
+    let proposer = Address::generate(&env);
+    let id = client.create_proposal(
+        &proposer,
+        &String::from_str(&env, "Prop"),
+        &String::from_str(&env, "desc"),
+        &100,
+        &3600,
+    );
+    client.cancel(&s1, &id);
+}
+
+/// initialize_multisig rejects a threshold of zero.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_initialize_multisig_zero_threshold_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1, s2], 0);
+}
+
+/// initialize_multisig rejects a threshold greater than the signer count.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_initialize_multisig_threshold_exceeds_signers_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    setup_multisig(&env, &client, &[s1, s2], 3);
+}
+
+/// initialize_multisig rejects an empty signer set.
+#[test]
+#[should_panic(expected = "Error(Contract, #")]
+fn test_initialize_multisig_empty_signers_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = new_client(&env);
+    let token_id = setup_token(&env, &Address::generate(&env));
+    let admins: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&env);
+    client.initialize_multisig(
+        &admins,
+        &1,
+        &token_id,
+        &0_i128,
+        &0_u64,
+        &60_u64,
+        &2_592_000_u64,
+        &false,
+        &0_u64,
+        &0_u64,
+        &0_u32,
+    );
+}
+
+// ── end #642 ──────────────────────────────────────────────────────────────────
