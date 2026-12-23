@@ -49,6 +49,28 @@ services:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     ports:
       - "6379:6379"
+    # ── Cache memory + eviction policy (#602) ───────────────────────────────
+    # Redis is used purely as a cache, so it must never grow unbounded and OOM
+    # the host. maxmemory caps the dataset at 256mb and allkeys-lru evicts the
+    # least-recently-used keys (including hot keys that have gone cold) once
+    # the cap is reached, keeping the working set resident.
+    #
+    # Persistence policy: the cache tolerates losing its entire contents on a
+    # restart (everything is re-populated from the backend on demand), so we
+    # disable both RDB snapshots (--save "") and the AOF (--appendonly no).
+    # This avoids fork/fsync stalls and keeps restarts fast. If the data-loss
+    # tolerance ever tightens, switch to a short RDB interval, e.g.
+    #   --save "900 1" --save "300 10" --appendonly no
+    command:
+      - redis-server
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+      - --appendonly
+      - "no"
     logging: *default-logging
     healthcheck:
       # Confirm Redis is accepting connections before dependent services start.
@@ -63,7 +85,12 @@ services:
       start_period: 3s
 
   stellar-node:
-    image: stellar/quickstart:latest@sha256:a61ce821add98adb4f3e3d6e757b2615dd169a2b39c7e30cd47cfa95074f97d9
+    # Pinned to an explicit quickstart release (not :latest) so an upstream
+    # image change cannot silently break local dev (#604). The digest is kept
+    # for reproducibility. To bump the version, follow the upgrade runbook in
+    # docs/runbooks/stellar-quickstart-upgrade.md and update both the tag and
+    # the digest together.
+    image: stellar/quickstart:v23.0.1@sha256:4f8dfd693deba57fddef7f0bc722e4782c2e606c8675e3adc5438cebae249295
     ports:
       - "8000:8000"
     environment:
