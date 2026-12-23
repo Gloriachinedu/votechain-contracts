@@ -23,6 +23,7 @@ export interface RawProposal {
   id: number;
   title: string;
   proposer: string;
+  description: string;
   votes_yes: number;
   votes_no: number;
   votes_abstain: number;
@@ -46,6 +47,26 @@ export interface VoteRecord {
    * explain their rationale. Not validated on-chain — see issue #103.
    */
   commentHash?: string | null;
+  /**
+   * When this vote's weight was claimed on behalf of `address` by a delegate
+   * (via `cast_vote_with_delegators`), this holds the delegate's address
+   * that cast the vote. `null`/absent means `address` voted directly (#329).
+   */
+  viaDelegate?: string | null;
+}
+
+/**
+ * Payload describing a parameter change proposal created via
+ * `create_parameter_change_proposal`. Used to render a before/after diff
+ * on the proposal detail page (#693).
+ */
+export interface ParameterChangePayload {
+  /** Config key that will be updated. */
+  configKey: string;
+  /** Value of the config key before the proposal executes. */
+  currentValue: string;
+  /** Value the config key will be set to once the proposal executes. */
+  proposedValue: string;
 }
 
 export interface Proposal {
@@ -64,4 +85,9 @@ export interface Proposal {
   votesCount: number;
   totalWeight: number;
   votes: VoteRecord[];
+  /**
+   * Present when this proposal is a parameter change proposal; describes the
+   * config key and its current vs. proposed value (#693).
+   */
+  parameterChange?: ParameterChangePayload | null;
 }

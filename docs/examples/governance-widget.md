@@ -39,16 +39,26 @@ package is not currently published to npm, so a jsDelivr URL will not work yet.
 |----------------|------------------|------------|------------------------------------------------------|
 | `api-url`      | string (URL)     | —          | Base URL of the VoteChain API. **Required.**         |
 | `theme`        | `light` \| `dark`| `light`    | Widget colour scheme.                                |
+| `locale`       | string (BCP 47)  | `en`       | Language used for widget labels and date formatting (for example `en`, `en-US`, `es`, `fr`, `de`, `ja`). |
+| `accent`       | string (CSS colour) | `#4f46e5` | Accent colour used for buttons, links, and highlights. Accepts any valid CSS colour (`#rrggbb`, `rgb()`, `hsl()`, named colours). |
 | `limit`        | number           | `5`        | Maximum number of proposals to display.              |
 | `filter-state` | string           | `active`   | Filter by proposal state (`active`, `passed`, `rejected`, `executed`, `cancelled`). Pass `""` to show all states. |
 
+All attributes are optional except `api-url`. With no configuration the widget
+renders in the light theme, in English, with the default accent colour.
+
 Changing an observed attribute after the element is connected causes the widget
-to rerender and fetch proposals again. For example:
+to update without a page reload. Changing `filter-state` or `limit` rerenders
+and fetches proposals again; changing `theme`, `locale`, or `accent` restyles
+and re-renders the existing data. For example:
 
 ```javascript
 const widget = document.querySelector("votechain-proposals");
 widget.setAttribute("filter-state", "passed");
 widget.setAttribute("limit", "3");
+widget.setAttribute("theme", "dark");
+widget.setAttribute("locale", "es");
+widget.setAttribute("accent", "#0ea5e9");
 ```
 
 ## Examples
@@ -73,6 +83,31 @@ widget.setAttribute("limit", "3");
   limit="10"
   filter-state="active">
 </votechain-proposals>
+```
+
+### Custom accent colour and locale
+
+Match your site's branding and language without any JavaScript:
+
+```html
+<votechain-proposals
+  api-url="https://api.votechain.dev"
+  theme="dark"
+  locale="fr"
+  accent="#e11d48"
+  limit="5"
+  filter-state="active">
+</votechain-proposals>
+```
+
+The same can be done at runtime, for example when a visitor switches the host
+site's theme or language:
+
+```javascript
+const widget = document.querySelector("votechain-proposals");
+widget.setAttribute("theme", "light");
+widget.setAttribute("locale", "de");
+widget.setAttribute("accent", "rgb(16, 185, 129)");
 ```
 
 ## CSS custom properties
@@ -114,6 +149,23 @@ trailing slash. The default backend configuration allows only
 `http://localhost:5173`; production origins must be configured explicitly. The
 widget sends a read-only request without credentials or an API key. Serve both
 the page and API over HTTPS in production to avoid mixed-content blocking.
+
+## Cross-origin isolation headers
+
+The API also sends `Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp`, and a restrictive
+`Permissions-Policy` (see `backend/src/middleware/securityHeaders.ts`). These do
+not affect the widget: it is a Web Component, not an `<iframe>`, and it only
+performs a CORS-mode `fetch`. COOP/COEP are enforced on the embedding
+*document* rather than on a JSON response consumed by `fetch`, and
+`Cross-Origin-Resource-Policy` is only evaluated for `no-cors` requests.
+Host pages therefore do not need to change anything, and a host page that
+itself sets `Cross-Origin-Embedder-Policy: require-corp` still loads the widget
+because the CORS response satisfies its embedder policy check.
+
+The one unsupported case is embedding or navigating to an API URL as a
+document (for example `<iframe src="{api-url}/...">`): `require-corp` applies
+there, but the API only returns JSON, so no document is meant to be embedded.
 
 ## Browser compatibility
 
