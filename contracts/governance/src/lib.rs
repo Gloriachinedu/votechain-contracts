@@ -28,19 +28,23 @@ mod prop_tests;
 #[cfg(test)]
 mod test;
 #[cfg(test)]
-pub mod test_helpers;
+mod test_already_voted_regression;
+#[cfg(test)]
+mod test_concurrency;
 #[cfg(test)]
 mod test_delegation;
 #[cfg(test)]
+mod test_duration_limits;
+#[cfg(test)]
 mod test_event_snapshots;
-#[cfg(test)]
-mod test_string_boundaries;
-#[cfg(test)]
-mod test_already_voted_regression;
 #[cfg(test)]
 mod test_factories;
 #[cfg(test)]
+pub mod test_helpers;
+#[cfg(test)]
 mod test_migration;
+#[cfg(test)]
+mod test_string_boundaries;
 
 use soroban_sdk::{contract, contractclient, contractimpl, token, Address, BytesN, Env, String, Vec};
 use types::{ConfigKey, ContractConfig, ContractError, ContractState, ProposalState, ProposalType, Proposal, ProposalTemplate, TemplateProposalParams, Vote, VoteRecord};
