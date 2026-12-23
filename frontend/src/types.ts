@@ -76,6 +76,20 @@ export interface VoteRecord {
   viaDelegate?: string | null;
 }
 
+/**
+ * Payload describing a parameter change proposal created via
+ * `create_parameter_change_proposal`. Used to render a before/after diff
+ * on the proposal detail page (#693).
+ */
+export interface ParameterChangePayload {
+  /** Config key that will be updated. */
+  configKey: string;
+  /** Value of the config key before the proposal executes. */
+  currentValue: string;
+  /** Value the config key will be set to once the proposal executes. */
+  proposedValue: string;
+}
+
 export interface Proposal {
   id: string;
   title: string;
@@ -100,4 +114,9 @@ export interface Proposal {
   votesCount: number;
   totalWeight: number;
   votes: VoteRecord[];
+  /**
+   * Present when this proposal is a parameter change proposal; describes the
+   * config key and its current vs. proposed value (#693).
+   */
+  parameterChange?: ParameterChangePayload | null;
 }
