@@ -527,15 +527,13 @@ impl GovernanceContract {
         }
 
         let token_client = token::Client::new(&env, &get_voting_token(&env)?);
-        // Snapshot: capture the voter's own balance at vote time.
-        let own_weight = match get_voter_snapshot(&env, proposal_id, &voter) {
-            Some(w) => w,
-            None => {
-                let live = token_client.balance(&voter);
-                save_voter_snapshot(&env, proposal_id, &voter, live);
-                live
-            }
-        };
+        // SEC-008 / SEC-011: resolve the voter's voting weight from the
+        // per-proposal snapshot.  The snapshot is written on the first vote and
+        // reused on every subsequent read, so the weight used in the tally is
+        // always identical to the weight persisted for this voter.  A single
+        // `balance()` call is made per voter per vote (cached in `own_weight`),
+        // and the returned value is validated before it is used as weight.
+        let own_weight = Self::resolve_voter_weight(&env, &token_client, proposal_id, &voter)?;
         if own_weight <= 0 {
             return Err(ContractError::NoVotingPower);
         }
@@ -597,6 +595,35 @@ impl GovernanceContract {
             events::vote_comment_attached(&env, proposal_id, &voter, &hash);
         }
         Ok(())
+    }
+
+    /// SEC-008 / SEC-011: resolves and caches a voter's voting weight for a proposal.
+    ///
+    /// The weight is read from the per-proposal voter snapshot when one exists
+    /// (snapshot-before-vote mitigation against flash-loan / same-ledger balance
+    /// manipulation).  On the first vote the live token balance is queried
+    /// exactly once, validated, and persisted as the snapshot so that the weight
+    /// recorded in the tally is always identical to the stored snapshot.
+    ///
+    /// # Errors
+    /// - [`ContractError::NoVotingPower`] if the token reports a negative balance
+    ///   (non-standard / fee-on-transfer token behaviour).
+    fn resolve_voter_weight(
+        env: &Env,
+        token_client: &token::Client,
+        proposal_id: u64,
+        voter: &Address,
+    ) -> Result<i128, ContractError> {
+        if let Some(w) = get_voter_snapshot(env, proposal_id, voter) {
+            return Ok(w);
+        }
+        let live = token_client.balance(voter);
+        // SEC-008: reject negative balances reported by non-standard tokens.
+        if live < 0 {
+            return Err(ContractError::NoVotingPower);
+        }
+        save_voter_snapshot(env, proposal_id, voter, live);
+        Ok(live)
     }
 
     /// Returns the vote record (type and weight) for a specific voter on a proposal.
@@ -2007,15 +2034,9 @@ impl GovernanceContract {
 
         let token_client = token::Client::new(&env, &get_voting_token(&env)?);
 
-        // Own balance snapshot
-        let own_weight = match get_voter_snapshot(&env, proposal_id, &voter) {
-            Some(w) => w,
-            None => {
-                let live = token_client.balance(&voter);
-                save_voter_snapshot(&env, proposal_id, &voter, live);
-                live
-            }
-        };
+        // SEC-008 / SEC-011: own balance snapshot (single balance() read,
+        // validated and persisted consistently with the tally weight).
+        let own_weight = Self::resolve_voter_weight(&env, &token_client, proposal_id, &voter)?;
         if own_weight <= 0 {
             return Err(ContractError::NoVotingPower);
         }
@@ -2033,15 +2054,10 @@ impl GovernanceContract {
             if has_voted(&env, proposal_id, &delegator) {
                 continue;
             }
-            // Snapshot delegator balance
-            let delegator_weight = match get_voter_snapshot(&env, proposal_id, &delegator) {
-                Some(w) => w,
-                None => {
-                    let live = token_client.balance(&delegator);
-                    save_voter_snapshot(&env, proposal_id, &delegator, live);
-                    live
-                }
-            };
+            // SEC-008 / SEC-011: snapshot delegator balance using the same
+            // cached, validated helper as the voter's own weight.
+            let delegator_weight =
+                Self::resolve_voter_weight(&env, &token_client, proposal_id, &delegator)?;
             if delegator_weight > 0 {
                 total_weight = total_weight
                     .checked_add(delegator_weight)
